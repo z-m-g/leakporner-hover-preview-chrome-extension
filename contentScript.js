@@ -6,10 +6,10 @@
     lulustream: {
       // The service moved to luluvids.top; pages still mix both hostnames.
       pattern: /^https?:\/\/(?:lulustream\.com|luluvids\.top)\/e\/([a-zA-Z0-9]+)/,
-      // No sprite URL can be built from the id any more: img.lulucdn.com is gone
-      // from DNS and the sheet now lives on the video storage host, whose address
-      // is only given by the embed page. lulustream.com redirects to a dead
-      // domain, so that page is always read from luluvids.top.
+      getSpriteUrl: (id) => `https://img.lulustream.co/${id}_xt.jpg`,
+      // The image host has already changed several times. When it fails, the sheet
+      // is located through the embed page instead. lulustream.com redirects to a
+      // dead domain, so that page is always read from luluvids.top.
       getSpritePageUrl: (id) => `https://luluvids.top/e/${id}`,
       // Every cell of this sheet is drawn with a 1px white border, which JPEG
       // compression bleeds one pixel further in.
@@ -80,7 +80,7 @@
     // last resort: only requested once every other provider has come up empty.
     // Note the id charset: abyssplayer ids contain '-' and '_'.
     abyssplayer: {
-      pattern: /^https?:\/\/abyssplayer\.com\/([A-Za-z0-9_-]+)/,
+      pattern: /^https?:\/\/(?:player\.)?abyssplayer\.com\/([A-Za-z0-9_-]+)/,
       getSpriteUrl: (id) => `https://img.freeimagecdn.net/image/${id}/0.jpg`,
       cols: 6,
       rows: 5,
@@ -95,8 +95,12 @@
   const MIN_FRAME_WIDTH = 48;
   const MIN_FRAME_HEIGHT = 27;
 
-  // A sprite host that never answers must not hold the hover open forever.
-  const IMAGE_TIMEOUT_MS = 8000;
+  // A sprite host that never answers must not hold the hover open forever. The
+  // sheet of a recent video can take many seconds the first time anyone asks for
+  // it, until the host has it in cache: giving up early would lose the preview.
+  const SHEET_TIMEOUT_MS = 20000;
+  // The ratio reference is small, and the sheet can be shown without it
+  const PREVIEW_TIMEOUT_MS = 8000;
 
   // Thumbnails the pointer merely crosses must not trigger a single request.
   const HOVER_DELAY_MS = 250;
@@ -155,8 +159,7 @@
         const result = {
           provider: providerName,
           id: match[1],
-          // Absent for providers whose sprite must be looked up (spritePageUrl)
-          spriteUrl: config.getSpriteUrl ? config.getSpriteUrl(match[1]) : null,
+          spriteUrl: config.getSpriteUrl(match[1]),
           cols: config.cols,
           rows: config.rows,
           frames: config.frames
@@ -318,14 +321,14 @@
   /**
    * Load an image and get its dimensions
    */
-  function loadSpriteImage(url) {
+  function loadSpriteImage(url, timeout) {
     return new Promise((resolve) => {
       const img = new Image();
       const timer = setTimeout(() => {
         img.onload = img.onerror = null;
         img.src = '';
         resolve({ status: 'timeout' });
-      }, IMAGE_TIMEOUT_MS);
+      }, timeout);
       img.onload = () => {
         clearTimeout(timer);
         resolve({ status: 'ok', width: img.naturalWidth, height: img.naturalHeight });
@@ -506,7 +509,7 @@
       return { outcome: 'later' };
     }
 
-    const image = await loadSpriteImage(spriteInfo.spriteUrl);
+    const image = await loadSpriteImage(spriteInfo.spriteUrl, SHEET_TIMEOUT_MS);
     // The status of a failed image is not readable, so the service worker pauses
     // a host on a run of failures instead.
     askBackground({ type: 'imageResult', host, status: image.status }).catch(() => {});
@@ -521,22 +524,24 @@
    * with the ratio reference of the sheet when it is found.
    */
   async function tryCandidate(candidate) {
-    if (!candidate.spriteUrl) {
+    let { outcome, dimensions } = await loadSheet(candidate);
+    if (outcome !== 'found' && candidate.spritePageUrl) {
       try {
         const { html } = await askBackground({ type: 'fetch', url: candidate.spritePageUrl });
-        candidate.spriteUrl = extractStorageSpriteUrl(html);
+        const spriteUrl = extractStorageSpriteUrl(html);
+        if (spriteUrl) {
+          candidate.spriteUrl = spriteUrl;
+          ({ outcome, dimensions } = await loadSheet(candidate));
+        }
       } catch (error) {
-        return { outcome: error.status === 404 || error.status === 410 ? 'missing' : 'later' };
+        if (error.status !== 404 && error.status !== 410) outcome = 'later';
       }
-      if (!candidate.spriteUrl) return { outcome: 'missing' };
     }
-
-    const { outcome, dimensions } = await loadSheet(candidate);
     if (outcome !== 'found') return { outcome };
     if (!candidate.previewUrl) return { outcome, ratioInfo: dimensions };
 
     // Deformed sheet: the undistorted preview image gives the real aspect ratio
-    const preview = await loadSpriteImage(candidate.previewUrl);
+    const preview = await loadSpriteImage(candidate.previewUrl, PREVIEW_TIMEOUT_MS);
     if (preview.status !== 'ok') return { outcome, ratioInfo: null };
     return {
       outcome,
@@ -567,9 +572,9 @@
   }
 
   /**
-   * Find the sprite URL in a lulu embed page. Recent pages name it directly as
-   * the player poster. Older ones still name the dead image host there, so the
-   * URL is derived from the video source instead: the video sits at
+   * Find the sprite URL in a lulu embed page. The player poster names it when it
+   * points at the storage host. Otherwise it names the image host that has just
+   * failed, so the URL is derived from the video source: the video sits at
    * <host>/<kind>/<dir>/<dir>/<code>_<quality>/... and its sheet at
    * <host>/i/<dir>/<dir>/<code>_xt.jpg. <code> is the storage file code, which
    * is not always the id used in the embed URL. Storage host names are mixed case.
@@ -748,9 +753,8 @@
       if (!candidate) continue;
 
       // Mirrors share their sheets: never ask for the same one twice
-      const address = candidate.spriteUrl || candidate.spritePageUrl;
-      if (search.seen.has(address)) continue;
-      search.seen.add(address);
+      if (search.seen.has(candidate.spriteUrl)) continue;
+      search.seen.add(candidate.spriteUrl);
 
       if (candidate.frames < BEST_FRAMES || !isCurrent()) {
         search.held.push(candidate);

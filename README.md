@@ -79,14 +79,13 @@ Click the extension icon in your browser toolbar to open the settings popup.
 | hgcloud | `hgcloud.to` | 10x10 | 100 | Highest |
 | short.icu | `short.icu` | 6x5 | 30 | Medium |
 | lulustream | `lulustream.com`, `luluvids.top` | 4x4 | 16 | Lower |
-| abyssplayer | `abyssplayer.com` | 6x5 | 30 | Last resort |
+| abyssplayer | `abyssplayer.com`, `player.abyssplayer.com` | 6x5 | 30 | Last resort |
 
 Sources are read one by one in random order. A 100-frame sprite is shown as soon
 as one loads; the others are only tried, richest first, when there is none.
 
-`lulustream` sprites live on a storage host that changes with every video, so
-their address cannot be built from the embed id. When nothing better is
-available, the extension reads the embed page on `luluvids.top` to find it,
+The image host of `lulustream` changes from time to time. When it fails, the
+extension reads the embed page on `luluvids.top` to find the sprite elsewhere,
 which is why it asks for access to `luluvids.top`.
 
 `abyssplayer` is the most common embed on the site but very rarely has a sprite,

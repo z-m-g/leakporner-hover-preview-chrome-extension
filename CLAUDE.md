@@ -167,7 +167,7 @@ EDGE CASES
 
 ---
 
-CURRENT IMPLEMENTATION STATUS (v1.4.0)
+CURRENT IMPLEMENTATION STATUS (v1.4.1)
 
 Files created:
 - manifest.json (MV3 with service worker)
@@ -202,9 +202,9 @@ site's own inline player script (`#kau-v-script`) trades each key for its embed:
 readDetailPage / runSearch (contentScript.js) do the same through the service
 worker ({type: 'stream'} message; background.js only posts to leakporner hosts),
 one tab at a time. Tabs that still carry data-embed are read directly.
-The request/answer shape above was read from the site's script, NOT observed:
-the endpoint could not be called from the dev sandbox. Check a real answer in
-the browser's Network tab before trusting it further.
+Answer shape confirmed by the user on 2026-12-16. Embeds of that video: luluvids.top,
+vidara.to, my3cloud.com (DoodStream), streamtape.com, morencius.com,
+player.abyssplayer.com.
 Listing thumbnails moved to 58img.top; that is unrelated to the previews.
 
 SPRITE SELECTION AND REQUEST LIMITS (v1.4.0):
@@ -224,7 +224,9 @@ strictly sequential. Do not reintroduce parallel probing.
   the host 5 minutes, or Retry-After up to 1 hour. Image statuses are not
   readable, so 6 failure points in a row (missing 1, timeout 2) pause an image
   host. A paused or timed-out source means "unknown", never "video removed".
-- Every image load is capped by IMAGE_TIMEOUT_MS.
+- Sheets get SHEET_TIMEOUT_MS (20 s): the first request for a recent video can be
+  very slow, until Cloudflare has the sheet in cache (measured on pixibay.cc:
+  5.4 s, then 0.1 s). The ratio image gets PREVIEW_TIMEOUT_MS (8 s).
 - The loading bar (lp-trickplay-loader) shows the progress of the search.
 
 PLACEHOLDER SPRITES:
@@ -273,10 +275,12 @@ SUPPORTED PROVIDERS:
 - lulustream (4x4 = 16 frames) - lower priority
   - Embed hosts: lulustream.com/e/<id> AND luluvids.top/e/<id>
     The service moved to luluvids.top; pages still mix both hostnames.
-  - Sprite: NOT derivable from the embed id. Never request img.lulucdn.com: it
-    went NXDOMAIN on its own authoritative servers on 2026-11-10 and lulu then
-    repointed its player poster at the storage host. The sheet (not deformed,
-    1200px on the long side) is served by the video storage host:
+  - Sprite: img.lulustream.co/<id>_xt.jpg (since 2026-12, works for older ids
+    too, no referer needed), not deformed, 1200px on the long side.
+  - The image host keeps changing: img.lulucdn.com went NXDOMAIN on 2026-11-10
+    (never request it), then posters named the storage host, then
+    img.lulustream.co. So when the direct URL fails, tryCandidate falls back on
+    the sheet kept by the video storage host:
       video:  https://<sub>.tnmr.org/v/<dirA>/<dirB>/<code>_h/h.mp4?...
       sprite: https://<sub>.tnmr.org/i/<dirA>/<dirB>/<code>_xt.jpg  (200, no referer needed)
     <sub> changes per video and is MIXED CASE (5t8RYSDVRRsc.tnmr.org): a
@@ -288,18 +292,17 @@ SUPPORTED PROVIDERS:
     1200px sheet, plus one pixel of JPEG bleed). cellInset: 2 clips it off
     (applyCellInset: clip-path + compensating scale). Do not reuse this sheet as
     a frame source without the inset.
-  - So the embed page is fetched and its p,a,c,k,e,d packed jwplayer config is
+  - For that fallback the embed page is fetched and its p,a,c,k,e,d packed jwplayer config is
     expanded as text (unpackScripts, never executed). extractStorageSpriteUrl
     reads the `image:` poster when it already names the storage host, and
     otherwise derives the URL from the `sources[].file` video URL (pages fetched
     earlier that same day still named img.lulucdn.com as poster).
   - The embed page is always fetched from luluvids.top (host permission):
     lulustream.com/e/<id> 301-redirects to luluvdo.com, which does not resolve.
-  - This lookup only runs once no 100-frame sprite was found.
 
 - abyssplayer (6x5 = 30 frames) - LAST RESORT, only probed when everything else
   came up empty (see lastResort in PROVIDERS)
-  - Embed host: abyssplayer.com/<id>. ids contain '-' and '_', so the pattern must
+  - Embed host: abyssplayer.com/<id> or player.abyssplayer.com/<id>. ids contain '-' and '_', so the pattern must
     be [A-Za-z0-9_-]+ ; [a-zA-Z0-9]+ silently truncates them.
   - Sprite: img.freeimagecdn.net/image/<id>/0.jpg, same backend as short.icu
   - Measured on the reference page: of the 10 articles whose ONLY embed is
