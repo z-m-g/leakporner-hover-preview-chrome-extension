@@ -54,3 +54,39 @@
   font-weight: 400;
   opacity: 0.75;
 }
+
+.lp-trickplay-loader {
+  position: absolute;
+  z-index: 100;
+  pointer-events: none;
+}
+
+.lp-trickplay-loader-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 4px;
+  background: rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+
+.lp-trickplay-loader-bar {
+  width: 0;
+  height: 100%;
+  background: linear-gradient(90deg, #3eb87b 0%, #a8f0cc 50%, #3eb87b 100%);
+  background-size: 200% 100%;
+  transition: width 0.3s ease-out;
+  animation: lp-trickplay-loading 1.2s linear infinite;
+}
+
+@keyframes lp-trickplay-loading {
+  from { background-position: 200% 0; }
+  to { background-position: 0 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lp-trickplay-loader-bar {
+    animation: none;
+  }
+}

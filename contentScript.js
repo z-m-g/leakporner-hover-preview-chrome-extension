@@ -98,18 +98,34 @@
   // A sprite host that never answers must not hold the hover open forever.
   const IMAGE_TIMEOUT_MS = 8000;
 
-  // Cache for detail page sprite info: Map<detailUrl, Array of sprite candidates sorted by frames>
-  const spriteCache = new Map();
+  // Thumbnails the pointer merely crosses must not trigger a single request.
+  const HOVER_DELAY_MS = 250;
 
-  // Probe results per sprite URL, so re-hovering never retries a dead host.
-  const probeCache = new Map();
+  // No provider has richer sheets, so the search stops as soon as one loads.
+  const BEST_FRAMES = 100;
 
-  // Probe results per embed page URL, so that page is fetched only once.
-  const pageSpriteCache = new Map();
+  const MINUTE = 60 * 1000;
+  const HOUR = 60 * MINUTE;
+  // How long each kind of search result is trusted
+  const FOUND_TTL_MS = 7 * 24 * HOUR;
+  // A sheet kept only because a richer one could not be checked at that moment
+  const FALLBACK_TTL_MS = HOUR;
+  const MISS_TTL_MS = 6 * HOUR;
+  const UNKNOWN_TTL_MS = 2 * MINUTE;
+  // The nonce read from a detail page expires, so old pages are read again
+  const PAGE_TTL_MS = HOUR;
+
+  // Prefix of the persisted results in chrome.storage.local (pruned by background.js)
+  const STORAGE_PREFIX = 'preview:';
+
+  // Searches by detail page URL. An interrupted search keeps what it has learned
+  // and resumes where it stopped the next time its thumbnail is hovered.
+  const searches = new Map();
 
   // Current hover state
   let currentArticle = null;
   let currentOverlay = null;
+  let currentLoader = null;
   let rafId = null;
   // Identifies the active hover: results from an abandoned one are discarded.
   let hoverToken = 0;
@@ -164,130 +180,70 @@
   }
 
   /**
-   * Fetch page via background script (bypasses CORS)
+   * Send a request to the service worker, which performs it without CORS limits.
+   * Rejects with the HTTP status when there is one.
    */
-  function fetchViaBackground(url) {
+  function askBackground(message) {
     return new Promise((resolve, reject) => {
-      chrome.runtime.sendMessage({ type: 'fetch', url }, (response) => {
+      chrome.runtime.sendMessage(message, (response) => {
         if (chrome.runtime.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
         } else if (response && response.success) {
-          resolve(response.html);
+          resolve(response);
         } else {
-          reject(new Error(response?.error || 'Unknown error'));
+          const error = new Error(response?.error || 'Unknown error');
+          error.status = response?.status;
+          reject(error);
         }
       });
     });
   }
 
   /**
-   * Ask the site's stream endpoint which embed a player tab points at
+   * Shuffle an array in place, so no host is always the first one asked
    */
-  function fetchStreamViaBackground(api, nonce, postId, player) {
-    return new Promise((resolve, reject) => {
-      chrome.runtime.sendMessage({ type: 'stream', api, nonce, postId, player }, (response) => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-        } else if (response && response.success) {
-          resolve(response.url);
-        } else {
-          reject(new Error(response?.error || 'Unknown error'));
-        }
-      });
-    });
+  function shuffle(items) {
+    for (let i = items.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [items[i], items[j]] = [items[j], items[i]];
+    }
+    return items;
   }
 
   /**
-   * List the embed URL behind every player tab of a detail page, '' for a tab
-   * that has no source. Returns null when the sources could not be read.
+   * Read a detail page and list its video sources, in random order. Throws when
+   * the sources cannot be read.
    *
    * The site no longer writes the embeds in the page: each tab only carries a
    * player key, and its own player script trades that key for the embed URL at
    * the endpoint named in the inline `kauCfg` object. Tabs that still carry a
    * data-embed attribute (the former markup) are read directly.
    */
-  async function resolveEmbedUrls(doc, html, embedSpans) {
-    const spans = Array.from(embedSpans);
+  async function readDetailPage(detailUrl) {
+    const { html } = await askBackground({ type: 'fetch', url: detailUrl });
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const spans = Array.from(doc.querySelectorAll('span.change-video'));
+    const page = { readAt: Date.now(), hasPlayers: spans.length > 0 };
+
     const inline = spans.filter((span) => span.hasAttribute('data-embed'));
     if (inline.length) {
-      return inline.map((span) => span.getAttribute('data-embed') || '');
+      page.sources = shuffle(inline.map((span) => ({ embedUrl: span.getAttribute('data-embed') || '' })));
+      return page;
     }
 
     const players = spans.map((span) => span.getAttribute('data-player')).filter(Boolean);
-    if (!players.length) return [];
+    page.sources = shuffle(players.map((player) => ({ player })));
+    if (!players.length) return page;
 
-    const postId = doc.querySelector('#kauvideo[data-post-id]')?.getAttribute('data-post-id');
+    page.postId = doc.querySelector('#kauvideo[data-post-id]')?.getAttribute('data-post-id');
     const configSource = html.match(/kauCfg\s*=\s*(\{[^;]*?\})\s*;/);
-    if (!postId || !configSource) return null;
-
-    let config;
-    try {
-      config = JSON.parse(configSource[1]);
-    } catch {
-      return null;
+    const config = configSource ? JSON.parse(configSource[1]) : {};
+    if (!page.postId || !config.api || !config.nonce) {
+      throw new Error('Unreadable player config');
     }
-    if (!config.api || !config.nonce) return null;
-
-    const answers = await Promise.all(players.map(
-      (player) => fetchStreamViaBackground(config.api, config.nonce, postId, player).catch(() => null)
-    ));
-
-    // A tab whose request failed is unknown, not empty
-    const known = answers.filter((url) => url !== null);
-    return known.length ? known : null;
-  }
-
-  /**
-   * Fetch detail page and extract sprite candidates sorted by frames (ascending),
-   * along with what the page says about the video still having sources at all
-   */
-  async function fetchPageInfo(detailUrl) {
-    // Check cache first
-    if (spriteCache.has(detailUrl)) {
-      return spriteCache.get(detailUrl);
-    }
-
-    try {
-      const html = await fetchViaBackground(detailUrl);
-      const parser = new DOMParser();
-      const doc = parser.parseFromString(html, 'text/html');
-
-      const embedSpans = doc.querySelectorAll('span.change-video');
-      const embedUrls = await resolveEmbedUrls(doc, html, embedSpans);
-
-      // The sources could not be read at all, which says nothing about the video
-      if (!embedUrls) return null;
-
-      const candidates = [];
-      const seenProviders = new Set();
-      let embedCount = 0;
-
-      for (const embedUrl of embedUrls) {
-        // The site keeps the player tabs but leaves them without a source once a
-        // video loses all of them, which is the clearest signal that it is gone.
-        if (!embedUrl) continue;
-        embedCount++;
-
-        const spriteInfo = parseEmbedUrl(embedUrl);
-        if (!spriteInfo) continue;
-
-        // Avoid duplicates from same provider
-        if (seenProviders.has(spriteInfo.provider)) continue;
-        seenProviders.add(spriteInfo.provider);
-
-        candidates.push(spriteInfo);
-      }
-
-      // Sort by frames ascending (lowest first for progressive loading)
-      candidates.sort((a, b) => a.frames - b.frames);
-
-      const info = { candidates, embedCount, hasPlayers: embedSpans.length > 0 };
-      spriteCache.set(detailUrl, info);
-      return info;
-    } catch {
-      // A failed fetch says nothing about the video, so report no result at all
-      return null;
-    }
+    page.api = config.api;
+    page.nonce = config.nonce;
+    return page;
   }
 
   /**
@@ -360,22 +316,23 @@
   }
 
   /**
-   * Load sprite image and get its dimensions
+   * Load an image and get its dimensions
    */
   function loadSpriteImage(url) {
     return new Promise((resolve) => {
       const img = new Image();
       const timer = setTimeout(() => {
+        img.onload = img.onerror = null;
         img.src = '';
-        resolve(null);
+        resolve({ status: 'timeout' });
       }, IMAGE_TIMEOUT_MS);
       img.onload = () => {
         clearTimeout(timer);
-        resolve({ width: img.naturalWidth, height: img.naturalHeight });
+        resolve({ status: 'ok', width: img.naturalWidth, height: img.naturalHeight });
       };
       img.onerror = () => {
         clearTimeout(timer);
-        resolve(null);
+        resolve({ status: 'error' });
       };
       img.src = url;
     });
@@ -528,83 +485,66 @@
   }
 
   /**
-   * Upgrade overlay to use a better sprite
-   */
-  function upgradeOverlay(container, newSpriteInfo, frameDimensions) {
-    const overlay = container.querySelector('.lp-trickplay-overlay');
-    if (!overlay) return;
-
-    // Calculate new dimensions
-    const containerWidth = parseFloat(container.style.width);
-    const containerHeight = parseFloat(container.style.height);
-
-    const dims = frameDimensions
-      ? calculateOverlayDimensions(newSpriteInfo, frameDimensions, containerWidth, containerHeight)
-      : { overlayWidth: containerWidth, overlayHeight: containerHeight, offsetX: 0, offsetY: 0 };
-
-    // Update overlay with new sprite
-    overlay.style.width = `${dims.overlayWidth}px`;
-    overlay.style.height = `${dims.overlayHeight}px`;
-    overlay.style.left = `${dims.offsetX}px`;
-    overlay.style.top = `${dims.offsetY}px`;
-    overlay.style.backgroundImage = `url(${newSpriteInfo.spriteUrl})`;
-    overlay.style.backgroundSize = `${newSpriteInfo.cols * 100}% ${newSpriteInfo.rows * 100}%`;
-    applyCellInset(overlay, newSpriteInfo, frameDimensions);
-
-    // Update stored sprite info
-    container._spriteInfo = newSpriteInfo;
-  }
-
-  /**
-   * Load sprite ratio info (from preview or sprite itself)
-   */
-  async function loadSpriteRatioInfo(spriteInfo) {
-    if (spriteInfo.previewUrl) {
-      // Load preview image to get correct aspect ratio
-      const previewDimensions = await loadSpriteImage(spriteInfo.previewUrl);
-      if (previewDimensions) {
-        return {
-          width: (previewDimensions.width / spriteInfo.previewCols) * spriteInfo.cols,
-          height: (previewDimensions.height / spriteInfo.previewRows) * spriteInfo.rows
-        };
-      }
-    } else {
-      // Load sprite directly for aspect ratio
-      const spriteDimensions = await loadSpriteImage(spriteInfo.spriteUrl);
-      if (spriteDimensions) {
-        return spriteDimensions;
-      }
-    }
-    return null;
-  }
-
-  /**
    * Reject sheets that are not usable sprites (missing, or placeholder images)
    */
   function isUsableSprite(spriteInfo, dimensions) {
-    if (!dimensions || !dimensions.width || !dimensions.height) return false;
+    if (!dimensions.width || !dimensions.height) return false;
     return dimensions.width / spriteInfo.cols >= MIN_FRAME_WIDTH &&
            dimensions.height / spriteInfo.rows >= MIN_FRAME_HEIGHT;
   }
 
   /**
-   * Load a sprite and its ratio reference, keeping the result for later hovers
+   * Load a sheet unless its host is paused. Resolves with an outcome: 'found'
+   * (with its dimensions), 'missing', or 'later' when nothing can be concluded.
    */
-  function probeSprite(spriteInfo) {
-    if (probeCache.has(spriteInfo.spriteUrl)) {
-      return probeCache.get(spriteInfo.spriteUrl);
+  async function loadSheet(spriteInfo) {
+    const host = new URL(spriteInfo.spriteUrl).hostname;
+    try {
+      const { paused } = await askBackground({ type: 'isPaused', host });
+      if (paused) return { outcome: 'later' };
+    } catch {
+      return { outcome: 'later' };
     }
 
-    const probe = Promise.all([
-      loadSpriteImage(spriteInfo.spriteUrl),
-      loadSpriteRatioInfo(spriteInfo)
-    ]).then(([dimensions, ratioInfo]) => ({
-      usable: isUsableSprite(spriteInfo, dimensions),
-      ratioInfo
-    }));
+    const image = await loadSpriteImage(spriteInfo.spriteUrl);
+    // The status of a failed image is not readable, so the service worker pauses
+    // a host on a run of failures instead.
+    askBackground({ type: 'imageResult', host, status: image.status }).catch(() => {});
 
-    probeCache.set(spriteInfo.spriteUrl, probe);
-    return probe;
+    if (image.status === 'timeout') return { outcome: 'later' };
+    if (image.status === 'error' || !isUsableSprite(spriteInfo, image)) return { outcome: 'missing' };
+    return { outcome: 'found', dimensions: { width: image.width, height: image.height } };
+  }
+
+  /**
+   * Try to get a displayable sheet out of a candidate. Same outcomes as loadSheet,
+   * with the ratio reference of the sheet when it is found.
+   */
+  async function tryCandidate(candidate) {
+    if (!candidate.spriteUrl) {
+      try {
+        const { html } = await askBackground({ type: 'fetch', url: candidate.spritePageUrl });
+        candidate.spriteUrl = extractStorageSpriteUrl(html);
+      } catch (error) {
+        return { outcome: error.status === 404 || error.status === 410 ? 'missing' : 'later' };
+      }
+      if (!candidate.spriteUrl) return { outcome: 'missing' };
+    }
+
+    const { outcome, dimensions } = await loadSheet(candidate);
+    if (outcome !== 'found') return { outcome };
+    if (!candidate.previewUrl) return { outcome, ratioInfo: dimensions };
+
+    // Deformed sheet: the undistorted preview image gives the real aspect ratio
+    const preview = await loadSpriteImage(candidate.previewUrl);
+    if (preview.status !== 'ok') return { outcome, ratioInfo: null };
+    return {
+      outcome,
+      ratioInfo: {
+        width: (preview.width / candidate.previewCols) * candidate.cols,
+        height: (preview.height / candidate.previewRows) * candidate.rows
+      }
+    };
   }
 
   /**
@@ -645,28 +585,279 @@
   }
 
   /**
-   * Probe a sprite whose URL has to be read from the provider's embed page.
-   * Resolves with the same shape as probeSprite plus the sprite to display,
-   * since the candidate itself carries no URL.
+   * Results outlive the page, except in incognito where nothing may reach the disk
    */
-  function probePageSprite(spriteInfo) {
-    const pageUrl = spriteInfo.spritePageUrl;
-    if (pageSpriteCache.has(pageUrl)) {
-      return pageSpriteCache.get(pageUrl);
+  const canPersist = !chrome.extension?.inIncognitoContext;
+
+  async function readStoredResult(detailUrl) {
+    if (!canPersist) return null;
+    try {
+      const key = STORAGE_PREFIX + detailUrl;
+      const result = (await chrome.storage.local.get(key))[key];
+      return result && result.expires > Date.now() ? result : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function storeResult(detailUrl, result) {
+    if (!canPersist) return;
+    chrome.storage.local.set({ [STORAGE_PREFIX + detailUrl]: result }).catch(() => {});
+  }
+
+  function resetSearch(search) {
+    Object.assign(search, {
+      result: null,
+      // Whether the sheet of a 'found' result was loaded since this page opened
+      loaded: false,
+      page: null,
+      // Candidates waiting for every source to be known
+      held: [],
+      // Sources and candidates that could not be checked, for the next attempt
+      laterSources: [],
+      laterHeld: [],
+      seen: new Set(),
+      embedCount: 0
+    });
+  }
+
+  /**
+   * Conclude a search. Kinds of result:
+   * - found: a sheet to display
+   * - gone: the page points at a dead video
+   * - none: nothing we can read, which says nothing about the video
+   * - unknown: something could not be checked; kept in memory only, briefly
+   */
+  function settle(search, kind, ttl, details = {}) {
+    search.result = { kind, expires: Date.now() + ttl, ...details };
+    search.loaded = kind === 'found';
+    if (kind !== 'unknown') storeResult(search.detailUrl, search.result);
+    return search.result;
+  }
+
+  /**
+   * Result that can be displayed without any request, if there is one
+   */
+  function getReadyResult(detailUrl) {
+    const search = searches.get(detailUrl);
+    if (!search?.result || search.result.expires <= Date.now()) return null;
+    return search.result.kind !== 'found' || search.loaded ? search.result : null;
+  }
+
+  /**
+   * Find the preview of a detail page. Runs on the same page never overlap: a new
+   * one waits for the request the previous one left in flight, and reuses it.
+   */
+  function findPreview(detailUrl, isCurrent, onProgress) {
+    let search = searches.get(detailUrl);
+    if (!search) {
+      search = { detailUrl, lastRun: Promise.resolve() };
+      resetSearch(search);
+      searches.set(detailUrl, search);
+    }
+    search.lastRun = search.lastRun
+      .then(() => (isCurrent() ? runSearch(search, isCurrent, onProgress) : null))
+      .catch(() => null);
+    return search.lastRun;
+  }
+
+  /**
+   * Look for a sheet one request at a time, and stop at the first rich one.
+   * Returns null when interrupted: whatever was learned stays in `search`.
+   */
+  async function runSearch(search, isCurrent, onProgress) {
+    const ready = getReadyResult(search.detailUrl);
+    if (ready) return ready;
+
+    if (search.result && search.result.expires <= Date.now()) {
+      // An unknown result resumes with what is left to check; others start over
+      if (search.result.kind === 'unknown') search.result = null;
+      else resetSearch(search);
     }
 
-    const nothing = { usable: false, ratioInfo: null, sprite: spriteInfo };
-    const probe = fetchViaBackground(pageUrl)
-      .then(async (html) => {
-        const spriteUrl = extractStorageSpriteUrl(html);
-        if (!spriteUrl) return nothing;
-        const sprite = { ...spriteInfo, spriteUrl };
-        return { ...(await probeSprite(sprite)), sprite };
-      })
-      .catch(() => nothing);
+    // A known sheet only has to be loaded again
+    if (!search.result && !search.page) {
+      search.result = await readStoredResult(search.detailUrl);
+      if (!isCurrent()) return null;
+    }
+    if (search.result) {
+      if (search.result.kind !== 'found') return search.result;
+      onProgress(0.5);
+      const { outcome } = await loadSheet(search.result.sprite);
+      if (outcome === 'found') {
+        search.loaded = true;
+        return search.result;
+      }
+      if (outcome === 'later') return null;
+      // The sheet has moved or is gone: search again
+      resetSearch(search);
+      if (!isCurrent()) return null;
+    }
 
-    pageSpriteCache.set(pageUrl, probe);
-    return probe;
+    if (search.page && search.page.sources.length + search.laterSources.length &&
+        Date.now() - search.page.readAt > PAGE_TTL_MS) {
+      resetSearch(search);
+    }
+
+    if (!search.page) {
+      onProgress(0.05);
+      try {
+        search.page = await readDetailPage(search.detailUrl);
+      } catch {
+        return settle(search, 'unknown', UNKNOWN_TTL_MS);
+      }
+    }
+
+    const { page } = search;
+    page.sources.push(...search.laterSources.splice(0));
+    search.held.push(...search.laterHeld.splice(0));
+
+    const succeed = (sprite, ratioInfo) => {
+      const unchecked = search.laterSources.length + search.laterHeld.length;
+      const ttl = sprite.frames < BEST_FRAMES && unchecked ? FALLBACK_TTL_MS : FOUND_TTL_MS;
+      return settle(search, 'found', ttl, { sprite, ratioInfo });
+    };
+
+    // Ask for the sources one by one. A rich candidate is tried on the spot, so
+    // the remaining tabs are usually never requested.
+    const sourceCount = page.sources.length;
+    while (page.sources.length) {
+      onProgress(0.15 + 0.6 * (1 - page.sources.length / sourceCount));
+      if (!isCurrent()) return null;
+
+      const source = page.sources[0];
+      let { embedUrl } = source;
+      if (embedUrl === undefined) {
+        try {
+          const { api, nonce, postId } = page;
+          embedUrl = (await askBackground({ type: 'stream', api, nonce, postId, player: source.player })).url;
+        } catch {
+          // A tab whose request failed is unknown, not empty
+          search.laterSources.push(page.sources.shift());
+          continue;
+        }
+      }
+      page.sources.shift();
+
+      // The site keeps the player tabs but leaves them without a source once a
+      // video loses all of them, which is the clearest signal that it is gone.
+      if (!embedUrl) continue;
+      search.embedCount++;
+
+      const candidate = parseEmbedUrl(embedUrl);
+      if (!candidate) continue;
+
+      // Mirrors share their sheets: never ask for the same one twice
+      const address = candidate.spriteUrl || candidate.spritePageUrl;
+      if (search.seen.has(address)) continue;
+      search.seen.add(address);
+
+      if (candidate.frames < BEST_FRAMES || !isCurrent()) {
+        search.held.push(candidate);
+        continue;
+      }
+      const { outcome, ratioInfo } = await tryCandidate(candidate);
+      if (outcome === 'found') return succeed(candidate, ratioInfo);
+      if (outcome === 'later') search.laterHeld.push(candidate);
+    }
+
+    // No rich sheet: fall back on the others, richest first. Last-resort providers
+    // rarely have a sheet at all, so they come after everything else.
+    shuffle(search.held).sort((a, b) =>
+      (a.lastResort ? 1 : 0) - (b.lastResort ? 1 : 0) || b.frames - a.frames);
+    const heldCount = search.held.length;
+    while (search.held.length) {
+      onProgress(0.75 + 0.2 * (1 - search.held.length / heldCount));
+      if (!isCurrent()) return null;
+
+      const candidate = search.held[0];
+      const { outcome, ratioInfo } = await tryCandidate(candidate);
+      search.held.shift();
+      if (outcome === 'found') return succeed(candidate, ratioInfo);
+      if (outcome === 'later') search.laterHeld.push(candidate);
+    }
+
+    if (search.laterSources.length || search.laterHeld.length) {
+      return settle(search, 'unknown', UNKNOWN_TTL_MS);
+    }
+
+    // Nothing anywhere. Call the video gone only when the page itself points that
+    // way: either every player slot is empty, or the sources it does list have
+    // lost their sprites.
+    const gone = (page.hasPlayers && search.embedCount === 0) || search.seen.size > 0;
+    return settle(search, gone ? 'gone' : 'none', MISS_TTL_MS);
+  }
+
+  /**
+   * Place an element exactly over the thumbnail of an article
+   */
+  function placeOverThumbnail(article, createElement) {
+    const thumbnail = findThumbnail(article);
+
+    // Find positioning parent
+    let positionParent = thumbnail.parentElement;
+    while (positionParent && positionParent !== article) {
+      if (getComputedStyle(positionParent).position !== 'static') break;
+      positionParent = positionParent.parentElement;
+    }
+    if (!positionParent) positionParent = article;
+
+    // Ensure parent has relative positioning
+    if (getComputedStyle(positionParent).position === 'static') {
+      positionParent.style.position = 'relative';
+    }
+
+    const thumbnailRect = thumbnail.getBoundingClientRect();
+    const parentRect = positionParent.getBoundingClientRect();
+    const element = createElement(thumbnailRect);
+    element.style.left = `${thumbnailRect.left - parentRect.left}px`;
+    element.style.top = `${thumbnailRect.top - parentRect.top}px`;
+    positionParent.appendChild(element);
+    return element;
+  }
+
+  /**
+   * Build the loading bar shown at the bottom of the thumbnail during a search
+   */
+  function createLoader(containerRect) {
+    const loader = document.createElement('div');
+    loader.className = 'lp-trickplay-loader';
+    loader.style.width = `${containerRect.width}px`;
+    loader.style.height = `${containerRect.height}px`;
+
+    const track = document.createElement('div');
+    track.className = 'lp-trickplay-loader-track';
+    const bar = document.createElement('div');
+    bar.className = 'lp-trickplay-loader-bar';
+    track.appendChild(bar);
+    loader.appendChild(track);
+    return loader;
+  }
+
+  function removeLoader() {
+    if (currentLoader) {
+      currentLoader.remove();
+      currentLoader = null;
+    }
+  }
+
+  /**
+   * Display what a search concluded, if it is worth displaying
+   */
+  function showResult(article, result) {
+    if (result.kind === 'gone') {
+      currentOverlay = placeOverThumbnail(article, createUnavailableOverlay);
+    } else if (result.kind === 'found') {
+      const { sprite, ratioInfo } = result;
+      const totalDuration = getDuration(article);
+      currentOverlay = placeOverThumbnail(
+        article, (rect) => createOverlay(sprite, rect, totalDuration, ratioInfo));
+
+      // Store sprite info and duration on container for mousemove handler
+      currentOverlay._spriteInfo = sprite;
+      currentOverlay._articleRect = article.getBoundingClientRect();
+      currentOverlay._totalDuration = totalDuration;
+    }
   }
 
   /**
@@ -677,108 +868,30 @@
     cleanupOverlay();
 
     const token = ++hoverToken;
+    const isCurrent = () => token === hoverToken;
     currentArticle = article;
 
     const detailUrl = getDetailUrl(article);
     if (!detailUrl) return;
 
-    // Get all sprite candidates sorted by frames (ascending)
-    const info = await fetchPageInfo(detailUrl);
+    let result = getReadyResult(detailUrl);
+    if (!result) {
+      await new Promise((resolve) => setTimeout(resolve, HOVER_DELAY_MS));
+      if (!isCurrent()) return;
 
-    // Check if we're still hovering the same article
-    if (token !== hoverToken || !info) return;
+      const loader = placeOverThumbnail(article, createLoader);
+      currentLoader = loader;
+      const bar = loader.querySelector('.lp-trickplay-loader-bar');
+      result = await findPreview(detailUrl, isCurrent, (progress) => {
+        bar.style.width = `${progress * 100}%`;
+      });
 
-    const { candidates, embedCount, hasPlayers } = info;
-
-    const thumbnail = findThumbnail(article);
-    const thumbnailRect = thumbnail.getBoundingClientRect();
-
-    // Find positioning parent
-    let positionParent = thumbnail.parentElement;
-    while (positionParent && positionParent !== article) {
-      const style = getComputedStyle(positionParent);
-      if (style.position !== 'static') break;
-      positionParent = positionParent.parentElement;
+      // Check if we're still hovering the same article
+      if (!isCurrent()) return;
+      removeLoader();
     }
 
-    if (!positionParent) positionParent = article;
-
-    // Ensure parent has relative positioning
-    const parentStyle = getComputedStyle(positionParent);
-    if (parentStyle.position === 'static') {
-      positionParent.style.position = 'relative';
-    }
-
-    // Calculate overlay position relative to parent
-    const parentRect = positionParent.getBoundingClientRect();
-    const articleRect = article.getBoundingClientRect();
-    const totalDuration = getDuration(article);
-
-    function place(container) {
-      container.style.left = `${thumbnailRect.left - parentRect.left}px`;
-      container.style.top = `${thumbnailRect.top - parentRect.top}px`;
-      positionParent.appendChild(container);
-      currentOverlay = container;
-    }
-
-    // Probe a tier of candidates at once: a slow or dead provider no longer delays
-    // the others, and the first sprite to answer is shown right away.
-    let shownFrames = 0;
-
-    function probeTier(tier, probe = probeSprite) {
-      return Promise.all(tier.map(async (candidate) => {
-        const { usable, ratioInfo, sprite = candidate } = await probe(candidate);
-
-        // Check if we're still hovering the same article
-        if (token !== hoverToken || !usable) return;
-
-        // A richer sprite already won the race
-        if (sprite.frames <= shownFrames) return;
-        shownFrames = sprite.frames;
-
-        if (!currentOverlay) {
-          // First working sprite: create and show overlay
-          const container = createOverlay(sprite, thumbnailRect, totalDuration, ratioInfo);
-
-          // Store sprite info and duration on container for mousemove handler
-          container._spriteInfo = sprite;
-          container._articleRect = articleRect;
-          container._totalDuration = totalDuration;
-
-          place(container);
-        } else {
-          // Better sprite loaded: upgrade overlay
-          upgradeOverlay(currentOverlay, sprite, ratioInfo);
-        }
-      }));
-    }
-
-    // Last-resort providers rarely have a sprite at all, so they are only asked
-    // once every other provider has come up empty.
-    await probeTier(candidates.filter((sprite) => sprite.spriteUrl && !sprite.lastResort));
-
-    // Some sprites can only be located by reading the provider's embed page.
-    // That costs an extra page fetch, so it is only done when the result would
-    // beat what is already on screen.
-    const lookedUp = candidates.filter(
-      (sprite) => sprite.spritePageUrl && sprite.frames > shownFrames
-    );
-    if (token === hoverToken && lookedUp.length) {
-      await probeTier(lookedUp, probePageSprite);
-    }
-
-    const lastResort = candidates.filter((sprite) => sprite.lastResort);
-    if (!currentOverlay && token === hoverToken && lastResort.length) {
-      await probeTier(lastResort);
-    }
-
-    // Nothing anywhere. Say so only when the page itself points at a dead video:
-    // either every player slot is empty, or the sources it does list have lost
-    // their sprites. Stay silent when we simply cannot read the providers listed.
-    if (currentOverlay || token !== hoverToken) return;
-    if ((hasPlayers && embedCount === 0) || candidates.length) {
-      place(createUnavailableOverlay(thumbnailRect));
-    }
+    if (result) showResult(article, result);
   }
 
   /**
@@ -809,13 +922,15 @@
    * Clean up overlay
    */
   function cleanupOverlay() {
-    // Invalidate in-flight probes so a late result cannot resurrect the overlay
+    // Interrupt the running search so a late result cannot resurrect the overlay
     hoverToken++;
 
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
+
+    removeLoader();
 
     if (currentOverlay) {
       currentOverlay.remove();

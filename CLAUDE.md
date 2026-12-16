@@ -167,7 +167,7 @@ EDGE CASES
 
 ---
 
-CURRENT IMPLEMENTATION STATUS (v1.3.3)
+CURRENT IMPLEMENTATION STATUS (v1.4.0)
 
 Files created:
 - manifest.json (MV3 with service worker)
@@ -199,22 +199,33 @@ site's own inline player script (`#kau-v-script`) trades each key for its embed:
   body:    {"id": <#kauvideo data-post-id>, "p": "player1"}
   answer:  {"u": "<embed url>"}   (missing/empty u = tab without a source)
 `kauCfg={"api":...,"nonce":...}` is an inline object in the detail page.
-resolveEmbedUrls (contentScript.js) does the same through the service worker
-({type: 'stream'} message; background.js only posts to leakporner hosts), one
-request per tab, in parallel, cached with the rest of the page info. Tabs that
-still carry data-embed are read directly. If the config is missing or every
-request fails, the page counts as unreadable (no overlay, nothing cached).
+readDetailPage / runSearch (contentScript.js) do the same through the service
+worker ({type: 'stream'} message; background.js only posts to leakporner hosts),
+one tab at a time. Tabs that still carry data-embed are read directly.
 The request/answer shape above was read from the site's script, NOT observed:
 the endpoint could not be called from the dev sandbox. Check a real answer in
 the browser's Network tab before trusting it further.
 Listing thumbnails moved to 58img.top; that is unrelated to the previews.
 
-SPRITE SELECTION:
-All candidates are probed concurrently (sprite image + ratio reference). The
-first usable one is displayed immediately and replaced whenever a sprite with
-more frames finishes loading. Probe results are cached per sprite URL, so a
-host that is down is never retried during the session. Every image load is
-capped by IMAGE_TIMEOUT_MS so an unresponsive host cannot stall the hover.
+SPRITE SELECTION AND REQUEST LIMITS (v1.4.0):
+Too many requests could get the user blocked, so the search (runSearch) is
+strictly sequential. Do not reintroduce parallel probing.
+- Nothing is requested before HOVER_DELAY_MS (250) on the same thumbnail.
+- Player tabs are asked one by one in RANDOM order. A 100-frame candidate is
+  tried on the spot and ends the search; 30/16-frame ones are held back and only
+  tried, richest first (lastResort at the end), when no 100-frame sheet loaded.
+- Leaving the thumbnail stops the search after the request in flight. Its state
+  stays in `searches` and the next hover resumes it.
+- Results (settle): found 7 days, or 1 hour if a richer sheet could not be
+  checked; gone/none 6 hours; unknown 2 minutes, in memory only. The others are
+  in chrome.storage.local under "preview:<detail url>", never in incognito, and
+  pruned by background.js at browser start (3000 max).
+- Pauses are owned by background.js (chrome.storage.session): 403/429/503 pause
+  the host 5 minutes, or Retry-After up to 1 hour. Image statuses are not
+  readable, so 6 failure points in a row (missing 1, timeout 2) pause an image
+  host. A paused or timed-out source means "unknown", never "video removed".
+- Every image load is capped by IMAGE_TIMEOUT_MS.
+- The loading bar (lp-trickplay-loader) shows the progress of the search.
 
 PLACEHOLDER SPRITES:
 pixibay.cc / huntrexus.com answer with a generic 320x240 image (instead of a
@@ -284,9 +295,7 @@ SUPPORTED PROVIDERS:
     earlier that same day still named img.lulucdn.com as poster).
   - The embed page is always fetched from luluvids.top (host permission):
     lulustream.com/e/<id> 301-redirects to luluvdo.com, which does not resolve.
-  - This lookup runs after the regular tier and only if it would beat the sprite
-    already shown, so a video with a working 100-frame sprite never pays for it.
-    Results are cached per embed page URL (pageSpriteCache).
+  - This lookup only runs once no 100-frame sprite was found.
 
 - abyssplayer (6x5 = 30 frames) - LAST RESORT, only probed when everything else
   came up empty (see lastResort in PROVIDERS)
@@ -314,8 +323,8 @@ declarativeNetRequestWithHostAccess plus host access to img.freeimagecdn.net.
 
 UNAVAILABLE OVERLAY:
 When no provider yields a frame, a message overlay replaces the preview. It is
-only shown when the page itself points at a dead video: hasPlayers && embedCount
-=== 0 (every player tab shipped empty), or candidates.length (real sources whose
+only shown for a 'gone' result, when the page itself points at a dead video:
+hasPlayers && embedCount === 0 (every player tab empty), or seen.size (real sources whose
 sprites are gone). When the page only lists providers we cannot read, stay
 silent - that says nothing about the video.
 

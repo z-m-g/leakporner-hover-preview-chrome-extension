@@ -36,12 +36,28 @@ When you hover over a video thumbnail on leakporner.com:
 
 - **Up to 100 Frame Preview**: Smooth scrubbing with cdnstream/cdnvids providers
 - **Configurable Frame Count**: Adjust max frames via extension popup (10-100)
-- **Progressive Loading**: Every provider is probed in parallel; the first sprite to answer shows immediately and is upgraded when a richer one arrives
+- **Light on Requests**: Nothing loads until you stay on a thumbnail, then sources are tried one at a time, in random order, until a 100-frame sprite is found
+- **Loading Bar**: A bar at the bottom of the thumbnail shows that the preview is on its way
 - **Time Indicator**: Shows current position and total duration (e.g., "3:25 / 7:50")
 - **Portrait Support**: Correctly displays portrait videos centered with black bars
-- **Caching**: Detail pages and sprite probe results are cached in memory, so a dead host is never retried
+- **Caching**: Previews found are remembered for 7 days, missing ones for 6 hours (see [Request Limits](#request-limits))
 - **Infinite Scroll**: Works with dynamically loaded content
 - **Performance**: Frame updates are throttled using requestAnimationFrame
+
+## Request Limits
+
+To avoid looking like abnormal traffic, the extension:
+
+- waits 250 ms before loading anything, so crossing a thumbnail costs nothing
+- sends one request at a time for a video, and stops at the first 100-frame sprite
+- picks the order of the sources at random, so no host is always asked first
+- leaves a host alone for at least 5 minutes when it answers 403, 429 or 503, or
+  when several of its images in a row fail to load
+- resumes an interrupted search instead of starting over
+
+Results are stored on your computer in the extension's own storage, which
+includes the addresses of the videos you hovered. Clearing the browsing history
+does not erase them; removing the extension does. Nothing is stored in incognito.
 
 ## Settings
 
@@ -65,8 +81,8 @@ Click the extension icon in your browser toolbar to open the settings popup.
 | lulustream | `lulustream.com`, `luluvids.top` | 4x4 | 16 | Lower |
 | abyssplayer | `abyssplayer.com` | 6x5 | 30 | Last resort |
 
-Every candidate is probed at once and the richest sprite that actually loads is
-shown, so a provider that is slow or down no longer costs you the preview.
+Sources are read one by one in random order. A 100-frame sprite is shown as soon
+as one loads; the others are only tried, richest first, when there is none.
 
 `lulustream` sprites live on a storage host that changes with every video, so
 their address cannot be built from the embed id. When nothing better is
@@ -90,8 +106,8 @@ site publishes with player tabs that have no source.
 
 The site does not write the embed URLs in its pages: each player tab only holds a
 key, which the extension trades for the embed URL at the site's own stream
-endpoint, exactly as the site's player does. That is one extra request per player
-tab the first time a video is hovered.
+endpoint, exactly as the site's player does. That is at most one extra request per
+player tab the first time a video is hovered.
 
 ### Missing sprites
 
