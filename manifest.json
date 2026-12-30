@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LeakPorner Trickplay Preview",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Adds video preview on hover for thumbnails on leakporner.com using sprite sheets",
   "icons": {
     "16": "icon16.png",
@@ -42,7 +42,11 @@
     "https://leakporner.com/*",
     "https://*.leakporner.com/*",
     "https://img.freeimagecdn.net/*",
-    "https://luluvids.top/*"
+    "https://luluvids.top/*",
+    "https://my3cloud.com/*",
+    "https://vidara.to/*",
+    "https://vidara.so/*",
+    "https://streamtape.com/*"
   ],
   "declarative_net_request": {
     "rule_resources": [

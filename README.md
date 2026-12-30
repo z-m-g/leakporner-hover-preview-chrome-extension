@@ -77,12 +77,21 @@ Click the extension icon in your browser toolbar to open the settings popup.
 | cdnvids | `cdnvids.top` | 10x10 | 100 | Highest |
 | morencius | `morencius.com` | 10x10 | 100 | Highest |
 | hgcloud | `hgcloud.to` | 10x10 | 100 | Highest |
+| doodstream | `my3cloud.com` | 6x6 | 36 | Medium |
 | short.icu | `short.icu` | 6x5 | 30 | Medium |
 | lulustream | `lulustream.com`, `luluvids.top` | 4x4 | 16 | Lower |
 | abyssplayer | `abyssplayer.com`, `player.abyssplayer.com` | 6x5 | 30 | Last resort |
+| embedorigin | `embedorigin.cc` | 3x3 | 9 | Lowest |
+| vidara | `vidara.to`, `vidara.so` | 3x3 | 9 | Lowest |
+| streamtape | `streamtape.com` | 3x3 | 9 | Lowest |
 
 Sources are read one by one in random order. A 100-frame sprite is shown as soon
 as one loads; the others are only tried, richest first, when there is none.
+
+`doodstream`, `vidara` and `streamtape` name their sprite only in their embed
+page, so the extension reads that page first, which is why it asks for access to
+`my3cloud.com`, `vidara.to`, `vidara.so` and `streamtape.com`. Recent `doodstream`
+videos only have a 16-frame sprite until the 36-frame one is generated.
 
 The image host of `lulustream` changes from time to time. When it fails, the
 extension reads the embed page on `luluvids.top` to find the sprite elsewhere,

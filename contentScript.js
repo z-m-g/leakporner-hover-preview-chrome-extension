@@ -11,6 +11,10 @@
       // is located through the embed page instead. lulustream.com redirects to a
       // dead domain, so that page is always read from luluvids.top.
       getSpritePageUrl: (id) => `https://luluvids.top/e/${id}`,
+      findSheets: (html) => {
+        const spriteUrl = extractStorageSpriteUrl(html);
+        return spriteUrl ? [{ spriteUrl }] : [];
+      },
       // Every cell of this sheet is drawn with a 1px white border, which JPEG
       // compression bleeds one pixel further in.
       cellInset: 2,
@@ -86,6 +90,78 @@
       rows: 5,
       frames: 30,
       lastResort: true
+    },
+    // The providers below only have small sheets. They are what is left for the
+    // many videos that none of the providers above carries.
+    embedorigin: {
+      pattern: /^https?:\/\/embedorigin\.cc\/e\/([a-zA-Z0-9]+)/,
+      getSpriteUrl: (id) => `https://img.streamorigin.cc/img/${id}/splash3.jpg`,
+      // Cells are separated, and the sheet framed, by 4px black bands
+      cellInset: 5,
+      cols: 3,
+      rows: 3,
+      frames: 9
+    },
+    // DoodStream. The sheets are named after a file code that only its embed
+    // page gives. That page names the VTT of the player's own thumbnail track:
+    // 36 cues of 200x112 in imgds.net/slides/<code>.jpg.
+    doodstream: {
+      pattern: /^https?:\/\/my3cloud\.com\/e\/([a-zA-Z0-9]+)/,
+      getSpritePageUrl: (id) => `https://my3cloud.com/e/${id}`,
+      findSheets: (html) => {
+        const match = html.match(/get_slides\/\d+\/([a-z0-9]+)\.jpg/);
+        if (!match) return [];
+        // The poster is itself a 4x4 sheet with the real aspect ratio. It serves
+        // as ratio reference for the deformed slides, and replaces them while
+        // they do not exist yet, which is the case for recent videos.
+        const splashUrl = `https://imgds.net/splash/${match[1]}.jpg`;
+        return [
+          {
+            spriteUrl: `https://imgds.net/slides/${match[1]}.jpg`,
+            previewUrl: splashUrl,
+            previewCols: 4,
+            previewRows: 4
+          },
+          {
+            spriteUrl: splashUrl,
+            previewUrl: null,
+            cellInset: 2,
+            cols: 4,
+            rows: 4,
+            frames: 16,
+            provisional: true
+          }
+        ];
+      },
+      cols: 6,
+      rows: 6,
+      frames: 36
+    },
+    vidara: {
+      pattern: /^https?:\/\/vidara\.(?:to|so)\/e\/([a-zA-Z0-9]+)/,
+      getSpritePageUrl: (id, embedUrl) => embedUrl,
+      findSheets: (html) => {
+        const match = html.match(
+          /property="og:image" content="(https:\/\/[a-zA-Z0-9.-]+\/thumbnail\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\.jpg)"/);
+        return match ? [{ spriteUrl: match[1] }] : [];
+      },
+      cols: 3,
+      rows: 3,
+      frames: 9
+    },
+    streamtape: {
+      pattern: /^https?:\/\/streamtape\.com\/e\/([a-zA-Z0-9]+)/,
+      getSpritePageUrl: (id) => `https://streamtape.com/e/${id}`,
+      findSheets: (html) => {
+        const match = html.match(
+          /https:\/\/thumb\.tapecontent\.net\/thumb\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\.jpg/);
+        return match ? [{ spriteUrl: match[0] }] : [];
+      },
+      // Cells are separated by 5px grey bands
+      cellInset: 4,
+      cols: 3,
+      rows: 3,
+      frames: 9
     }
   };
 
@@ -114,6 +190,8 @@
   const FOUND_TTL_MS = 7 * 24 * HOUR;
   // A sheet kept only because a richer one could not be checked at that moment
   const FALLBACK_TTL_MS = HOUR;
+  // A sheet standing in for a richer one that its host has not generated yet
+  const PROVISIONAL_TTL_MS = 24 * HOUR;
   const MISS_TTL_MS = 6 * HOUR;
   const UNKNOWN_TTL_MS = 2 * MINUTE;
   // The nonce read from a detail page expires, so old pages are read again
@@ -159,7 +237,8 @@
         const result = {
           provider: providerName,
           id: match[1],
-          spriteUrl: config.getSpriteUrl(match[1]),
+          // Absent when the sheet can only be located through the embed page
+          spriteUrl: config.getSpriteUrl ? config.getSpriteUrl(match[1]) : null,
           cols: config.cols,
           rows: config.rows,
           frames: config.frames
@@ -167,7 +246,7 @@
         if (config.lastResort) result.lastResort = true;
         if (config.cellInset) result.cellInset = config.cellInset;
         if (config.getSpritePageUrl) {
-          result.spritePageUrl = config.getSpritePageUrl(match[1]);
+          result.spritePageUrl = config.getSpritePageUrl(match[1], match[0]);
         }
 
         // Add preview info for providers with deformed sprites
@@ -353,8 +432,9 @@
 
     let overlayWidth, overlayHeight, offsetX, offsetY;
 
-    if (Math.abs(frameRatio - containerRatio) < 0.01) {
-      // Ratios are close enough, fill the container
+    if (Math.abs(frameRatio / containerRatio - 1) < 0.03) {
+      // Ratios are close enough, fill the container: a stretch this small is
+      // invisible, unlike the hairline bars it replaces
       overlayWidth = containerWidth;
       overlayHeight = containerHeight;
       offsetX = 0;
@@ -436,7 +516,7 @@
   /**
    * Build the overlay shown when no provider could supply a single frame
    */
-  function createUnavailableOverlay(containerRect) {
+  function createUnavailableOverlay(containerRect, unreadCount) {
     const container = document.createElement('div');
     container.className = 'lp-trickplay-container lp-trickplay-container--message';
     container.style.width = `${containerRect.width}px`;
@@ -448,7 +528,10 @@
 
     const detail = document.createElement('span');
     detail.className = 'lp-trickplay-message-detail';
-    detail.textContent = 'this video has probably been removed';
+    // Sources we cannot read may well be alive: only blame the video without them
+    detail.textContent = unreadCount
+      ? 'its other players are not supported'
+      : 'this video has probably been removed';
     message.appendChild(detail);
 
     container.appendChild(message);
@@ -524,14 +607,17 @@
    * with the ratio reference of the sheet when it is found.
    */
   async function tryCandidate(candidate) {
-    let { outcome, dimensions } = await loadSheet(candidate);
+    let { outcome, dimensions } = candidate.spriteUrl
+      ? await loadSheet(candidate)
+      : { outcome: 'missing' };
     if (outcome !== 'found' && candidate.spritePageUrl) {
       try {
         const { html } = await askBackground({ type: 'fetch', url: candidate.spritePageUrl });
-        const spriteUrl = extractStorageSpriteUrl(html);
-        if (spriteUrl) {
-          candidate.spriteUrl = spriteUrl;
+        // The page can name several sheets, best first
+        for (const sheet of PROVIDERS[candidate.provider].findSheets(html)) {
+          Object.assign(candidate, sheet);
           ({ outcome, dimensions } = await loadSheet(candidate));
+          if (outcome !== 'missing') break;
         }
       } catch (error) {
         if (error.status !== 404 && error.status !== 410) outcome = 'later';
@@ -622,14 +708,16 @@
       laterSources: [],
       laterHeld: [],
       seen: new Set(),
-      embedCount: 0
+      embedCount: 0,
+      // Sources from providers we cannot read
+      unreadCount: 0
     });
   }
 
   /**
    * Conclude a search. Kinds of result:
    * - found: a sheet to display
-   * - gone: the page points at a dead video
+   * - gone: the sources we can read have no sheet, or the page lists none
    * - none: nothing we can read, which says nothing about the video
    * - unknown: something could not be checked; kept in memory only, briefly
    */
@@ -719,7 +807,8 @@
 
     const succeed = (sprite, ratioInfo) => {
       const unchecked = search.laterSources.length + search.laterHeld.length;
-      const ttl = sprite.frames < BEST_FRAMES && unchecked ? FALLBACK_TTL_MS : FOUND_TTL_MS;
+      let ttl = sprite.provisional ? PROVISIONAL_TTL_MS : FOUND_TTL_MS;
+      if (sprite.frames < BEST_FRAMES && unchecked) ttl = FALLBACK_TTL_MS;
       return settle(search, 'found', ttl, { sprite, ratioInfo });
     };
 
@@ -750,11 +839,15 @@
       search.embedCount++;
 
       const candidate = parseEmbedUrl(embedUrl);
-      if (!candidate) continue;
+      if (!candidate) {
+        search.unreadCount++;
+        continue;
+      }
 
       // Mirrors share their sheets: never ask for the same one twice
-      if (search.seen.has(candidate.spriteUrl)) continue;
-      search.seen.add(candidate.spriteUrl);
+      const address = candidate.spriteUrl || candidate.spritePageUrl;
+      if (search.seen.has(address)) continue;
+      search.seen.add(address);
 
       if (candidate.frames < BEST_FRAMES || !isCurrent()) {
         search.held.push(candidate);
@@ -767,8 +860,10 @@
 
     // No rich sheet: fall back on the others, richest first. Last-resort providers
     // rarely have a sheet at all, so they come after everything else.
+    // Between equals, one whose sheet needs no embed page costs a request less.
     shuffle(search.held).sort((a, b) =>
-      (a.lastResort ? 1 : 0) - (b.lastResort ? 1 : 0) || b.frames - a.frames);
+      (a.lastResort ? 1 : 0) - (b.lastResort ? 1 : 0) || b.frames - a.frames ||
+      (a.spriteUrl ? 0 : 1) - (b.spriteUrl ? 0 : 1));
     const heldCount = search.held.length;
     while (search.held.length) {
       onProgress(0.75 + 0.2 * (1 - search.held.length / heldCount));
@@ -789,7 +884,7 @@
     // way: either every player slot is empty, or the sources it does list have
     // lost their sprites.
     const gone = (page.hasPlayers && search.embedCount === 0) || search.seen.size > 0;
-    return settle(search, gone ? 'gone' : 'none', MISS_TTL_MS);
+    return settle(search, gone ? 'gone' : 'none', MISS_TTL_MS, { unreadCount: search.unreadCount });
   }
 
   /**
@@ -850,7 +945,8 @@
    */
   function showResult(article, result) {
     if (result.kind === 'gone') {
-      currentOverlay = placeOverThumbnail(article, createUnavailableOverlay);
+      currentOverlay = placeOverThumbnail(
+        article, (rect) => createUnavailableOverlay(rect, result.unreadCount));
     } else if (result.kind === 'found') {
       const { sprite, ratioInfo } = result;
       const totalDuration = getDuration(article);

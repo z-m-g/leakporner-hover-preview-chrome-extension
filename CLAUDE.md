@@ -167,7 +167,7 @@ EDGE CASES
 
 ---
 
-CURRENT IMPLEMENTATION STATUS (v1.4.1)
+CURRENT IMPLEMENTATION STATUS (v1.4.2)
 
 Files created:
 - manifest.json (MV3 with service worker)
@@ -300,6 +300,27 @@ SUPPORTED PROVIDERS:
   - The embed page is always fetched from luluvids.top (host permission):
     lulustream.com/e/<id> 301-redirects to luluvdo.com, which does not resolve.
 
+- SMALL-SHEET PROVIDERS (v1.4.2). Many videos only carry these (measured
+  2026-12-30 on a video whose 6 tabs were bysezoxexe, embedorigin, vidara.so,
+  my3cloud, streamtape, abyssplayer). No referer needed for any of their images.
+  A provider with findSheets(html) has its sheet located through its embed page
+  (one extra request, host permission needed); it may return several sheets,
+  best first.
+  - doodstream (6x6 = 36 frames): embed my3cloud.com/e/<id>. The page names the
+    player's thumbnail VTT, //i.doodcdn.io/get_slides/<n>/<code>.jpg (36 cues of
+    200x112); the sheet is imgds.net/slides/<code>.jpg (1200x672, deformed).
+    <code> is NOT the embed id. imgds.net/splash/<code>.jpg is a 4x4 sheet with
+    the real ratio: used as ratio reference, and as a provisional 16-frame sheet
+    (kept 24 h) for recent videos whose slides answer 302 without Location.
+  - embedorigin (3x3 = 9): embed embedorigin.cc/e/<id>, sheet
+    img.streamorigin.cc/img/<id>/splash3.jpg (1294x736), built from the id
+    alone. 4px black bands around and between cells -> cellInset 5.
+  - vidara (3x3 = 9): embed vidara.to or vidara.so /e/<id>; sheet is the page's
+    og:image, https://<host>/thumbnail/<x>/<id>.jpg (960x540, no bands).
+  - streamtape (3x3 = 9): embed streamtape.com/e/<id>; sheet
+    thumb.tapecontent.net/thumb/<id>/<name>.jpg read from the page (1276x715),
+    5px grey bands between cells -> cellInset 4.
+
 - abyssplayer (6x5 = 30 frames) - LAST RESORT, only probed when everything else
   came up empty (see lastResort in PROVIDERS)
   - Embed host: abyssplayer.com/<id> or player.abyssplayer.com/<id>. ids contain '-' and '_', so the pattern must
@@ -326,7 +347,9 @@ declarativeNetRequestWithHostAccess plus host access to img.freeimagecdn.net.
 
 UNAVAILABLE OVERLAY:
 When no provider yields a frame, a message overlay replaces the preview. It is
-only shown for a 'gone' result, when the page itself points at a dead video:
+only shown for a 'gone' result. Its second line blames the video ("probably been
+removed") only when no tab holds a provider we cannot read (unreadCount === 0);
+otherwise it says the other players are not supported. 'gone' means:
 hasPlayers && embedCount === 0 (every player tab empty), or seen.size (real sources whose
 sprites are gone). When the page only lists providers we cannot read, stay
 silent - that says nothing about the video.
